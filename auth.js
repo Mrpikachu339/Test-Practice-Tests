@@ -1665,8 +1665,12 @@ function ensureTapticSwitch(){
       trusted:!!(e&&e.isTrusted),target:e&&e.target&&e.target.id?e.target.id:'pt-haptic-switch',at:performance.now()
     });
   },true);
-  input.addEventListener('change',function(){
+  input.addEventListener('change',function(e){
     window.__ptTapticToggleCount=(window.__ptTapticToggleCount||0)+1;
+    window.__ptTapticChangeEvents=(window.__ptTapticChangeEvents||[]).concat({
+      trusted:!!(e&&e.isTrusted),target:'pt-haptic-switch',
+      at:(window.performance&&performance.now)?performance.now():Date.now()
+    });
     /* Re-arm so every subsequent label activation is a genuine toggle. */
     input.checked=false;
   },true);
@@ -1814,7 +1818,11 @@ function ptWrapNativeChildren(el){
   try{if(el.querySelector&&el.querySelector('input,select,textarea,label'))return false}catch(e){}
   /* Skip elements that are already native-label wrappers or have no children. */
   try{if(el.querySelector&&el.querySelector('.pt-native-haptic-lbl'))return false}catch(e){}
-  if(!el.childNodes||!el.childNodes.length)return false;
+  /* Wrap childNodes (not just element children) so text-only controls such as
+     <button>A) ...</button> and #pt-intro-bestow put their plain text inside
+     the native label too. A real finger tap then lands on that label. */
+  var kids=el.childNodes?Array.prototype.slice.call(el.childNodes):[];
+  if(!kids.length)return false;
   var label=document.createElement('label');
   label.className='pt-native-haptic-lbl';
   label.style.cssText='display:contents;cursor:inherit';
@@ -1847,16 +1855,20 @@ function ptWrapNativeChildren(el){
       },false);
     }
   }catch(e){}
-  while(el.firstChild)label.appendChild(el.firstChild);
+  for(var i=0;i<kids.length;i++){
+    if(kids[i]&&kids[i].parentNode===el)label.appendChild(kids[i]);
+  }
   el.appendChild(label);
   window.__ptNativeHapticWrapped=(window.__ptNativeHapticWrapped||0)+1;
   return true;
 }
 /* Every clickable control on the site — top bar, cards, MCQs, tabs, chips,
-   accordions, swatches, emoji pills, modal keys and Tools panels. */
-var PT_HAPTIC_CONTROL_SELECTOR='button,a,.opt,summary,[role="button"],[role="tab"],[onclick],[tabindex="0"],'+
+   accordions, swatches, emoji pills, modal keys and Tools panels. Question
+   choices are listed explicitly because test pages render them after boot. */
+var PT_HAPTIC_CONTROL_SELECTOR='button,a,.choices button,.choices > *,.opt,.choice,.option,'+
+  '#pt-intro-bestow,#pt-intro-skip,#pt-intro-gate-skip,summary,[role="button"],[role="tab"],[onclick],[tabindex="0"],'+
   '.pt-pill-opt,.pt-theme-swatch,.pt-theme-card,.pt-theme-cat-toggle,.pt-emoji-opt,.pt-settings-toggle,'+
-  '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.t a';
+  '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.test-card,.t-tab,.t a';
 function ptIsHapticControl(el){
   if(!el||el.nodeType!==1||!el.matches)return false;
   if(el.id==='pt-haptic-switch'||el.id==='pt-haptic-label')return false;
@@ -1865,6 +1877,8 @@ function ptIsHapticControl(el){
 }
 function bindNativeSwitchLabels(root){
   if(!root)return 0;
+  /* The real switch must exist before any label links to it, on every page. */
+  ensureTapticSwitch();
   var list=[];
   try{
     if(root.nodeType===1&&ptIsHapticControl(root))list.push(root);
@@ -1877,6 +1891,7 @@ function bindNativeSwitchLabels(root){
 }
 function ptSyncNativeHapticLabels(){
   var on=hapticsEnabled(),n=0;
+  if(on)ensureTapticSwitch();
   var labels=document.querySelectorAll?document.querySelectorAll('label.pt-native-haptic-lbl'):[];
   for(var i=0;i<labels.length;i++){
     try{
@@ -1928,6 +1943,8 @@ function ptInitHaptics(){
 }
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',ptInitHaptics,{once:true});
 else ptInitHaptics();
+/* Second full pass after every asset/render settles; idempotent. */
+if(window.addEventListener)window.addEventListener('load',ptInitHaptics,{once:true});
 function hapticsLabel(){
   var b=settingsModal&&settingsModal.querySelector('#pt-settings-haptics');
   if(!b)return;
@@ -2409,6 +2426,9 @@ function playIntro(force){
   try{
     ensureIntroOverlay();
     if(!introOverlay||introOverlay.parentNode!==document.body)throw new Error('intro mount failed');
+    /* Wrap the Bestow button's text immediately, before the gate is shown. */
+    bindNativeSwitchLabels(introOverlay);
+    ptSyncNativeHapticLabels();
     var welcome=introOverlay.querySelector('#pt-intro-welcome'),badge=profileBadgeText(currentUser());
     if(welcome)welcome.textContent=badge?('Welcome back, '+badge):'Welcome to your practice workspace';
     gate=introOverlay.querySelector('#pt-intro-gate');
