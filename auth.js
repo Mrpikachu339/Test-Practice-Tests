@@ -1562,27 +1562,103 @@ function playNoise(delay,dur,vol,cutoff){
     src.start(t0);src.stop(t0+dur+0.02);
   }catch(e){}
 }
-/* Every sound cue owns its matching haptic pulse. Audio follows the Sound
-   Effects toggle; haptics follow the separate Haptics toggle, so muting sound
-   never suppresses touch feedback (including on silent iPhones). */
-function soundHaptic(kind){
+/* ---------- one cue table: sound envelope => matching haptic rhythm --------
+   `at` is the millisecond offset of every audible transient in the cue's synth
+   function. The haptic engine fires on those exact offsets, so a two-note
+   "da-ding" is a two-pulse "buz-buzz", a four-note streak is a four-pulse
+   roll, and the long distorted wrong-answer fall gets a heavier, longer buzz.
+   `pattern` is the matching Vibration-API envelope for Android. */
+var PT_CUES={
+  correct:{
+    at:[0,75],
+    pattern:[26,34,30],
+    audio:function(){playTone(523,0,0.085,0.14,'sine');playTone(659,0.075,0.085,0.13,'sine')}
+  },
+  streak:{
+    at:[0,70,140,210],
+    pattern:[35,30,24,22,20,20,32,40],
+    audio:function(){[523,659,784,1046].forEach(function(f,k){playTone(f,k*0.07,0.075,0.145,'sine')})}
+  },
+  wrong:{
+    at:[0,60,140],
+    pattern:[58,54,50,54,62,40],
+    audio:function(){playTone(190,0,0.14,0.11,'triangle',140);playNoise(0.06,0.12,0.05,900)}
+  },
+  flag:{
+    at:[0,35],
+    pattern:[13,18,13],
+    audio:function(){playTone(700,0,0.035,0.10,'sine');playTone(900,0.035,0.035,0.09,'sine')}
+  },
+  pop:{
+    at:[0],
+    pattern:[9],
+    audio:function(){playTone(420,0,0.04,0.10,'sine')}
+  },
+  introCharge:{
+    at:[0,120,240,360,480],
+    pattern:[16,58,13,40,14,40,17,46,22],
+    audio:function(){
+      playTone(90,0,0.58,0.055,'sawtooth',250);
+      playTone(140,0.05,0.5,0.035,'triangle',380);
+      [0.12,0.24,0.36,0.48].forEach(function(d,k){playTone(900+k*180,d,0.028,0.045,'square')});
+    }
+  },
+  introImpact:{
+    at:[0,70,160,300],
+    pattern:[68,34,46,34,58,34,92,44],
+    audio:function(){
+      playNoise(0,0.30,0.16,2200);
+      playTone(78,0,0.34,0.17,'sawtooth',38);
+      playTone(1250,0,0.05,0.10,'square');
+      playTone(2200,0.02,0.035,0.07,'square');
+    }
+  },
+  introReveal:{
+    at:[0,60],
+    pattern:[16,28,18,38],
+    audio:function(){
+      playTone(920,0,0.04,0.09,'square');
+      playTone(1320,0.06,0.04,0.085,'square');
+      playNoise(0.02,0.10,0.05,3200);
+    }
+  }
+};
+function ptCueTimes(name){var c=PT_CUES[name];return c&&c.at?c.at.slice():[0]}
+/* Every PTSound call now goes through this one gate, so no cue can ever play
+   audio without its matching haptic schedule (and close calls collapse to a
+   single cue through hapticPattern's 120ms dedupe). */
+function ptCue(name,opts){
+  var cue=PT_CUES[name];
+  if(!cue)return false;
+  opts=opts||{};
+  if(opts.audio!==false){try{if(cue.audio)cue.audio()}catch(e){}}
   try{
-    if(kind==='correct'&&window.PTHaptics)PTHaptics.correct();
-    else if(kind==='wrong'&&window.PTHaptics)PTHaptics.wrong();
-    else if(kind==='streak'&&window.PTHaptics)PTHaptics.streak();
-    else if(window.PTHaptics)PTHaptics.tap();
+    if(hapticsEnabled()){
+      window.__ptCueLog=(window.__ptCueLog||[]).concat({
+        name:name,
+        at:(window.performance&&performance.now)?performance.now():Date.now(),
+        offsets:(cue.at||[0]).slice(),
+        pattern:(cue.pattern||[8]).slice()
+      });
+      if(window.__ptCueLog.length>200)window.__ptCueLog=window.__ptCueLog.slice(-200);
+    }
   }catch(e){}
-}
-function soundEvent(fn,kind){
-  try{fn()}catch(e){}
-  soundHaptic(kind);
+  /* Mark the moment this cue owned the touch channel. Legacy pages that call
+     PTSound.flag() AND PTHaptics.tap() for one tap must not add a stray second
+     buzz that contradicts the flag rhythm. */
+  ptLastCueHapticAt=(window.performance&&performance.now)?performance.now():Date.now();
+  try{
+    if(PTHaptics&&PTHaptics[name])return PTHaptics[name]();
+    if(PTHaptics&&PTHaptics.tap)return PTHaptics.tap();
+  }catch(e){}
+  return false;
 }
 var PTSound={
-  correct:function(){soundEvent(function(){playTone(523,0,0.085,0.14,'sine');playTone(659,0.075,0.085,0.13,'sine')},'correct')},
-  streak:function(){soundEvent(function(){[523,659,784,1046].forEach(function(f,k){playTone(f,k*0.07,0.075,0.145,'sine')})},'streak')},
-  wrong:function(){soundEvent(function(){playTone(190,0,0.14,0.11,'triangle',140)},'wrong')},
-  flag:function(){soundEvent(function(){playTone(700,0,0.035,0.10,'sine');playTone(900,0.035,0.035,0.09,'sine')},'tap')},
-  pop:function(){soundEvent(function(){playTone(420,0,0.04,0.10,'sine')},'tap')},
+  correct:function(){return ptCue('correct')},
+  streak:function(){return ptCue('streak')},
+  wrong:function(){return ptCue('wrong')},
+  flag:function(){return ptCue('flag')},
+  pop:function(){return ptCue('pop')},
   enabled:soundEnabled,
   volume:soundVolume,
   setVolume:function(v){setSoundVolume(v,false)},
@@ -1591,24 +1667,11 @@ var PTSound={
   toggleMute:function(){if(soundEnabled()){PTSound.mute();return false}PTSound.unmute();return true},
   setEnabled:function(on){if(on)PTSound.unmute();else PTSound.mute()},
   toggle:function(){return PTSound.toggleMute()},
-  preview:function(){PTSound.pop()},
-  chime:function(){PTSound.streak()},
-  introCharge:function(){
-    playTone(90,0,0.58,0.055,'sawtooth',250);
-    playTone(140,0.05,0.5,0.035,'triangle',380);
-    [0.12,0.24,0.36,0.48].forEach(function(d,k){playTone(900+k*180,d,0.028,0.045,'square')});
-  },
-  introImpact:function(){
-    playNoise(0,0.30,0.16,2200);
-    playTone(78,0,0.34,0.17,'sawtooth',38);
-    playTone(1250,0,0.05,0.10,'square');
-    playTone(2200,0.02,0.035,0.07,'square');
-  },
-  introReveal:function(){
-    playTone(920,0,0.04,0.09,'square');
-    playTone(1320,0.06,0.04,0.085,'square');
-    playNoise(0.02,0.10,0.05,3200);
-  },
+  preview:function(){return PTSound.pop()},
+  chime:function(){return PTSound.streak()},
+  introCharge:function(){return ptCue('introCharge')},
+  introImpact:function(){return ptCue('introImpact')},
+  introReveal:function(){return ptCue('introReveal')},
   ready:function(){return soundReady}
 };
 window.PTSound=PTSound;
@@ -1682,18 +1745,20 @@ function tapticBurst(count){
   if(!hapticsEnabled())return false;
   var box=ensureTapticSwitch();if(!box)return false;
   var n=Math.max(1,count||1);
-  /* No timers: programmatic switch toggles stay inside the active gesture for
-     Android/Vibration API. iOS ignores these, and receives native label taps. */
+  /* iOS only plays the switch haptic when the <label for=…> is activated.
+     Clicking the hidden <input> directly is silent on WebKit, so every pulse
+     must go through the label. No timers inside the loop: the whole burst
+     stays inside the active gesture. */
   for(var i=0;i<n;i++){
     try{box.input.checked=false}catch(e){}
-    try{box.input.click()}catch(e){}
+    try{box.label.click()}catch(e){}
     try{box.input.checked=false}catch(e){}
   }
   return true;
 }
 /* Android gets Vibration API pulses plus programmatic switch toggles; iOS gets
    its Taptic Engine only from the trusted real <label for> taps below. */
-var ptLastPatternKey='',ptLastPatternAt=0;
+var ptLastPatternKey='',ptLastPatternValue='',ptLastPatternAt=0,ptLastCueHapticAt=0;
 /* Sequenced pulse trains let one haptic cue follow the exact rhythm of the
    audio envelope, confetti shower and CSS keyframes. navigator.vibrate gets
    the full patterned envelope once, and each scheduled delay re-fires the
@@ -1729,18 +1794,68 @@ function hapticPattern(pattern,count,delays,label){
      answer. Collapse the identical back-to-back pattern into one cue so the
      vibration stays in lockstep with the sound instead of double-firing. */
   var key=String(label||'')+String(pattern)+'|'+count,now=(window.performance&&performance.now)?performance.now():Date.now();
-  if(ptLastPatternKey===key&&now-ptLastPatternAt<90)return true;
-  ptLastPatternKey=key;ptLastPatternAt=now;
+  /* A generic tick fired in the same gesture as a sound cue would add a pulse
+     the audio never had. The sound cue already scheduled the matching touch. */
+  if((!label||label==='tap'||label==='pulse')&&now-ptLastCueHapticAt<160)return true;
+  if(ptLastPatternKey===key&&now-ptLastPatternAt<120)return true;
+  if(ptLastPatternValue===String(pattern)+'|'+count&&now-ptLastPatternAt<120)return true;
+  ptLastPatternKey=key;ptLastPatternValue=String(pattern)+'|'+count;ptLastPatternAt=now;
   return pulseTrain(delays||[0],pattern||[8],count||1,label||'pulse');
 }
+/* Every named tactile cue reads its offsets from the same PT_CUES table that
+   drives the audio synth, so sound and touch can never drift apart. */
+function cuePattern(name,count){
+  var cue=PT_CUES[name]||{};
+  return hapticPattern(cue.pattern||[8],count||1,cue.at||[0],name);
+}
 var ptLastHaptic=0,ptLastHapticTarget=null,ptLastTouchHaptic=0;
+function ptIsIOS(){
+  try{
+    var ua=navigator.userAgent||'';
+    if(/iPad|iPhone|iPod/.test(ua))return true;
+    /* iPadOS 13+ masquerades as desktop Safari but reports touch points. */
+    return navigator.platform==='MacIntel'&&(navigator.maxTouchPoints||0)>1;
+  }catch(e){return false}
+}
 function ptHapticInteractive(el){
   if(!el||!el.closest)return null;
-  if(el.closest('.pt-native-haptic-lbl'))return null;
-  return el.closest('button,a,.opt,summary,[role="button"],[role="tab"],[onclick],[tabindex="0"],'+
+  var nativeLbl=el.closest('.pt-native-haptic-lbl');
+  if(nativeLbl){
+    /* iOS already receives its Taptic pulse from the trusted label tap itself,
+       so a second programmatic pulse would double it. Android has no label
+       haptic, so continue from the control that owns the label and tick once
+       through the Vibration API. */
+    if(ptIsIOS())return null;
+    el=nativeLbl.parentElement||nativeLbl;
+  }
+  var hit=el.closest('button,a,.opt,.choice,.option,.choices>*,#pt-intro-bestow,#pt-intro-skip,#pt-intro-gate-skip,summary,[role="button"],[role="tab"],[role="option"],[role="link"],[role="menuitem"],[role="switch"],[onclick],[tabindex],'+
     '.pt-pill-opt,.pt-theme-swatch,.pt-theme-card,.pt-theme-cat-toggle,.pt-emoji-opt,.pt-settings-toggle,'+
-    '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.t a,.t,'+
+    '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.test-card,.t-tab,.t a,.t,.qimg,.pt-auth-user-badge,.pt-update-card,'+
     '[data-theme],[data-emoji],[data-font-scale],[data-fx-level],[data-daily-goal],[data-ui-reset],[data-reset]');
+  if(hit)return hit;
+  /* Text entry fields still deserve a touch tick on Android. Password fields
+     and the auth gate are deliberately excluded, and iOS already gives its
+     own keyboard feedback. */
+  var textField=el.closest('input,textarea');
+  if(textField){
+    try{
+      if(textField.closest('#pt-auth-gate,#pt-auth-modal,#pt-admin-modal,#pt-user-modal,.pt-auth-gate,.pt-auth-card'))return null;
+      if(textField.matches('input[type="password"],input[type="checkbox"],input[type="radio"],input[type="range"],input[type="file"],input[type="color"],input[type="button"],input[type="submit"],input[type="reset"]'))return null;
+      if(!textField.matches('input[type="text"],input[type="search"],input[type="email"],input[type="number"],input[type="tel"],input[type="url"],input:not([type]),textarea'))return null;
+      if(textField.disabled||textField.readOnly)return null;
+      return textField;
+    }catch(e){return null}
+  }
+  /* Any other element the page itself marks/behaves as clickable (span badges,
+     delegated handlers, cursor:pointer widgets) gets the same fallback tick. */
+  var node=el;
+  for(var i=0;i<6&&node&&node!==document.body;i++){
+    if(node.matches&&node.matches('input,select,textarea,label'))return null;
+    if(node.onclick)return node;
+    try{if(window.getComputedStyle&&getComputedStyle(node).cursor==='pointer')return node}catch(e){}
+    node=node.parentElement;
+  }
+  return null;
 }
 /* Passive, synchronous tap haptics: no forwarding layer, no preventDefault,
    and nothing ever painted above the control the finger actually touches. */
@@ -1767,37 +1882,56 @@ if(document.addEventListener){
   document.addEventListener('click',function(){ptLastGesture=performance.now()},{capture:true,passive:true});
 }
 var PTHaptics={
-  correct:function(){return hapticPattern([30,65,45,15,55,15,75],2,[0,95,155,225,305],'correct')},
-  streak:function(){return hapticPattern([45,40,35,35,30,35,25,40,20,45,20],3,[0,70,140,220,310,410,520],'confetti')},
-  confetti:function(){return hapticPattern([45,40,35,35,30,35,25,40,20,45,20],3,[0,70,140,220,310,410,520],'confetti')},
-  wrong:function(){return hapticPattern([60,80,75],1,[0,140],'wrong')},
-  tap:function(){return hapticPattern([8],1,[0],'tap')},
-  pulse:function(){return hapticPattern([10],1,[0],'pulse')},
-  introCharge:function(){return hapticPattern([12,30,12,30,15,30,18,30,22],2,[0,160,300,420,510],'introCharge')},
-  introImpact:function(){return hapticPattern([60,45,70],3,[0,70,160],'introImpact')},
-  introReveal:function(){return hapticPattern([18,35,24],2,[0,80],'introReveal')},
+  correct:function(){return cuePattern('correct',2)},
+  streak:function(){return cuePattern('streak',3)},
+  confetti:function(){return cuePattern('streak',3)},
+  wrong:function(){return cuePattern('wrong',1)},
+  tap:function(){return cuePattern('pop',1)},
+  pop:function(){return cuePattern('pop',1)},
+  pulse:function(){return cuePattern('pop',1)},
+  flag:function(){return cuePattern('flag',1)},
+  introCharge:function(){return cuePattern('introCharge',2)},
+  introImpact:function(){return cuePattern('introImpact',3)},
+  introReveal:function(){return cuePattern('introReveal',2)},
   enabled:hapticsEnabled,
   setEnabled:function(on){setHaptics(!!on)},
   toggle:function(){setHaptics(!hapticsEnabled());return hapticsEnabled()},
   tapticReady:function(){return !!ptTaptic}
 };
 window.PTHaptics=PTHaptics;
-window.__ptHapticPatterns={
-  tap:[0],correct:[0,95,155,225,305],confetti:[0,70,140,220,310,410,520],
-  wrong:[0,140],introCharge:[0,160,300,420,510],introImpact:[580,650,740],
-  introReveal:[1160,1240]
-};
+window.__ptHapticPatterns=(function(){
+  var out={},k;
+  for(k in PT_CUES){if(PT_CUES.hasOwnProperty(k))out[k]=PT_CUES[k].at.slice()}
+  out.confetti=PT_CUES.streak.at.slice();
+  out.tap=PT_CUES.pop.at.slice();
+  out.pulse=PT_CUES.pop.at.slice();
+  out.introImpact=out.introImpact.map(function(v){return v+580});
+  out.introReveal=out.introReveal.map(function(v){return v+1160});
+  return out;
+})();
 if(document.addEventListener){
   document.addEventListener('touchstart',ptPassiveHaptic,{capture:true,passive:true});
   document.addEventListener('click',ptPassiveHaptic,{capture:true,passive:true});
-  /* Checkbox / radio / select toggles get the same crisp tactile tick even
-     though they are excluded from child wrapping (they own native controls). */
+  /* Checkbox / radio / select / colour / file controls get the same crisp
+     tactile tick even though they are excluded from child wrapping (they own
+     native controls). The volume slider is left out because its own change
+     handler already fires a preview cue with haptics. */
   document.addEventListener('change',function(e){
     var t=e&&e.target;
-    if(!t||!t.matches||!t.matches('input[type="checkbox"],input[type="radio"],select'))return;
+    if(!t||!t.matches||!t.matches('input[type="checkbox"],input[type="radio"],input[type="color"],input[type="file"],select'))return;
     if(t.id==='pt-haptic-switch'||t.id==='pt-haptic-label')return;
+    if(t.closest&&t.closest('#pt-auth-gate,#pt-auth-modal,#pt-admin-modal,#pt-user-modal'))return;
     PTHaptics.tap();
   },true);
+  /* Tapping the zoom viewer's empty surface dismisses it. It is a scroll
+     container, so it cannot carry a label without breaking panning; give the
+     dismiss gesture its own tick instead (Android; iOS has no vibration API
+     for non-label surfaces). */
+  document.addEventListener('click',function(e){
+    var t=e&&e.target;
+    if(!t)return;
+    if(t.id==='zo'||(t.classList&&t.classList.contains('zw')))PTHaptics.tap();
+  },false);
 }
 
 /* ---------- inline native switch labels (zero overlay, zero forwarding) -----
@@ -1810,7 +1944,7 @@ function ptWrapNativeChildren(el){
   if(!el||el.nodeType!==1)return false;
   if(el.id==='pt-haptic-switch'||el.id==='pt-haptic-label')return false;
   if(el.classList&&el.classList.contains('pt-native-haptic-lbl'))return false;
-  if(!el.matches||el.matches('input,select,textarea'))return false;
+  if(!el.matches||el.matches('input,select,textarea,option,optgroup'))return false;
   /* Never nest a label inside another label: it would swallow its own tap. */
   try{if(el.closest&&el.closest('label'))return false}catch(e){}
   /* Do not wrap controls that contain form controls or labels; that creates
@@ -1822,7 +1956,33 @@ function ptWrapNativeChildren(el){
      <button>A) ...</button> and #pt-intro-bestow put their plain text inside
      the native label too. A real finger tap then lands on that label. */
   var kids=el.childNodes?Array.prototype.slice.call(el.childNodes):[];
-  if(!kids.length)return false;
+  if(!kids.length){
+    /* Icon and colour swatch buttons are painted entirely by CSS, so there is
+       no content to move into a label. Add a transparent in-bounds label as
+       the control's own child: it is not an overlay floating above the page,
+       it is the button's own surface, so the same finger tap still reaches
+       the button handler while WebKit sees a real <label for> and fires the
+       Taptic Engine. */
+    try{
+      var tag=(el.tagName||'').toUpperCase();
+      var role=(el.getAttribute&&el.getAttribute('role')||'').toLowerCase();
+      if(tag!=='BUTTON'&&role!=='button')return false;
+      var cs=window.getComputedStyle?getComputedStyle(el):null;
+      if(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.opacity==='0'))return false;
+      var rect=el.getBoundingClientRect?el.getBoundingClientRect():null;
+      if(!rect||rect.width<8||rect.height<8)return false;
+      if(cs&&cs.position==='static')el.style.position='relative';
+      var fill=document.createElement('label');
+      fill.className='pt-native-haptic-lbl pt-native-haptic-fill';
+      fill.setAttribute('aria-hidden','true');
+      fill.tabIndex=-1;
+      fill.style.cssText='display:block;position:absolute;inset:0;margin:0;padding:0;border:0;background:transparent;cursor:inherit;font-size:0;line-height:0';
+      if(hapticsEnabled())fill.setAttribute('for','pt-haptic-switch');
+      el.appendChild(fill);
+      window.__ptNativeHapticWrapped=(window.__ptNativeHapticWrapped||0)+1;
+      return true;
+    }catch(e){return false}
+  }
   var label=document.createElement('label');
   label.className='pt-native-haptic-lbl';
   label.style.cssText='display:contents;cursor:inherit';
@@ -1866,14 +2026,50 @@ function ptWrapNativeChildren(el){
    accordions, swatches, emoji pills, modal keys and Tools panels. Question
    choices are listed explicitly because test pages render them after boot. */
 var PT_HAPTIC_CONTROL_SELECTOR='button,a,.choices button,.choices > *,.opt,.choice,.option,'+
-  '#pt-intro-bestow,#pt-intro-skip,#pt-intro-gate-skip,summary,[role="button"],[role="tab"],[onclick],[tabindex="0"],'+
+  '#pt-intro-bestow,#pt-intro-skip,#pt-intro-gate-skip,#pt-auth-user-badge,.pt-auth-user-badge,summary,[role="button"],[role="tab"],[role="option"],[role="link"],[role="menuitem"],[role="switch"],[onclick],[tabindex="0"],'+
   '.pt-pill-opt,.pt-theme-swatch,.pt-theme-card,.pt-theme-cat-toggle,.pt-emoji-opt,.pt-settings-toggle,'+
-  '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.test-card,.t-tab,.t a';
+  '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.test-card,.t-tab,.t a,.qimg';
 function ptIsHapticControl(el){
   if(!el||el.nodeType!==1||!el.matches)return false;
   if(el.id==='pt-haptic-switch'||el.id==='pt-haptic-label')return false;
   if(el.classList&&el.classList.contains('pt-native-haptic-lbl'))return false;
   try{return el.matches(PT_HAPTIC_CONTROL_SELECTOR)}catch(e){return false}
+}
+/* Selector matching catches declared controls. Some widgets (profile badge,
+   delegated spans, third-party tool buttons) only advertise themselves with
+   cursor:pointer or a tabindex/role. Scan those too so "every clickable thing"
+   really means every clickable thing, including elements added later. */
+function ptCollectPointerControls(root){
+  var out=[];
+  if(!root||root.nodeType!==1||!root.querySelectorAll)return out;
+  var all;
+  try{all=root.querySelectorAll('*')}catch(e){return out}
+  var cap=Math.min(all.length,4000);
+  for(var i=0;i<cap;i++){
+    var el=all[i];
+    if(!el||el.nodeType!==1)continue;
+    if(el.id==='pt-haptic-switch'||el.id==='pt-haptic-label')continue;
+    if(el.classList&&el.classList.contains('pt-native-haptic-lbl'))continue;
+    if(!el.matches||el.matches('input,select,textarea,option,optgroup,area'))continue;
+    try{if(el.closest('label'))continue}catch(e){}
+    try{if(el.querySelector(':scope > label.pt-native-haptic-lbl'))continue}catch(e){}
+    var clickable=false;
+    try{
+      if(el.onclick)clickable=true;
+      else if(el.tabIndex>=0)clickable=true;
+      else if(el.tagName==='BUTTON'||el.tagName==='A'||el.tagName==='SUMMARY')clickable=true;
+      else{
+        var role=(el.getAttribute&&el.getAttribute('role')||'').toLowerCase();
+        if(role==='button'||role==='tab'||role==='option'||role==='link'||role==='menuitem'||role==='switch')clickable=true;
+        else{
+          var cs=window.getComputedStyle?getComputedStyle(el):null;
+          if(cs&&cs.cursor==='pointer'&&cs.visibility!=='hidden'&&cs.display!=='none')clickable=true;
+        }
+      }
+    }catch(e){}
+    if(clickable)out.push(el);
+  }
+  return out;
 }
 function bindNativeSwitchLabels(root){
   if(!root)return 0;
@@ -1882,7 +2078,10 @@ function bindNativeSwitchLabels(root){
   var list=[];
   try{
     if(root.nodeType===1&&ptIsHapticControl(root))list.push(root);
-    if(root.querySelectorAll)list=list.concat(Array.prototype.slice.call(root.querySelectorAll(PT_HAPTIC_CONTROL_SELECTOR)));
+    if(root.querySelectorAll){
+      list=list.concat(Array.prototype.slice.call(root.querySelectorAll(PT_HAPTIC_CONTROL_SELECTOR)));
+      list=list.concat(ptCollectPointerControls(root));
+    }
   }catch(e){}
   var n=0;
   for(var i=0;i<list.length;i++)if(ptWrapNativeChildren(list[i]))n++;
@@ -2076,10 +2275,13 @@ function introCue(name,t){
   if(!introFired||introFired[name])return;
   introFired[name]=t;
   window.__ptIntroEvents=introFired;
+  /* One call now starts both the synth and the matching haptic envelope at
+     the exact same offsets: charge 0/120/240/360/480ms, impact 580ms,
+     reveal 1160ms. Audio is skipped when Mute Intro Audio is on; haptics
+     still follow the separate Haptics toggle. */
   try{
-    if(name==='charge')PTHaptics.introCharge();
-    else if(name==='impact')PTHaptics.introImpact();
-    else if(name==='reveal')PTHaptics.introReveal();
+    var cueName=name==='charge'?'introCharge':(name==='impact'?'introImpact':(name==='reveal'?'introReveal':''));
+    if(cueName)ptCue(cueName,{audio:introAudioActive});
   }catch(e){}
   if(name==='charge'){
     introCueTimers.push(setTimeout(function(){introCue('impact',0.58)},580),
@@ -2395,16 +2597,15 @@ function launchIntroAnimation(){
   window.__ptIntroAnimationStart=introStart;
   introCueTimers.forEach(clearTimeout);introCueTimers=[];
   /* Same three-line Web Audio path for playIntro(false) and playIntro(true).
-     Mute Intro Audio is the only condition; nothing checks ctx.state. */
+     Mute Intro Audio is the only condition; nothing checks ctx.state. The
+     single introCue('charge') call below owns charge + impact + reveal audio
+     AND their haptic envelopes, so the two can never drift apart. */
   introAudioActive=introSoundEnabled();
-  if(introAudioActive){
-    armSound();
-    PTSound.introCharge();
-    introCueTimers.push(setTimeout(function(){PTSound.introImpact()},580),
-      setTimeout(function(){PTSound.introReveal()},1160));
-  }
+  if(introAudioActive)armSound();
   introCue('charge',0);
-  window.__ptIntroHapticTimeline=[0,160,300,420,510,580,650,740,1160,1240];
+  window.__ptIntroHapticTimeline=ptCueTimes('introCharge')
+    .concat(ptCueTimes('introImpact').map(function(v){return v+580}))
+    .concat(ptCueTimes('introReveal').map(function(v){return v+1160}));
   introSeek(0);
   introRaf=requestAnimationFrame(introTick);
 }
