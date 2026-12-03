@@ -193,10 +193,22 @@ function readCustomThemeList(){
   try{var parsed=typeof raw==='string'?JSON.parse(raw||'[]'):raw;if(Array.isArray(parsed))arr=parsed}catch(e){}
   var out=[];
   arr.forEach(function(x){var t=parseThemeStorage(x);if(t)out.push(t)});
+  /* Older builds saved only the single applied theme (pt_custom_theme) before
+     the saved-theme list existed. Keep that theme in the list too. */
+  var singular=parseThemeStorage(lsGet('pt_custom_theme'));
+  if(singular)out.push(singular);
   /* Merge the account's cloud list (and any legacy row.settings copy) so a
      fresh browser never hides themes created on another device. */
   var cloud=profileCache?customThemeListFromProfile(profileCache):[];
   return mergeThemeLists(out,cloud);
+}
+/* Push the merged local + cloud list back into localStorage once per page, so
+   the saved-theme list survives even when the cloud row is briefly unavailable
+   and older single-theme saves are promoted into MY CUSTOM THEMES. */
+function syncCustomThemeList(){
+  var list=readCustomThemeList();
+  if(list.length)writeCustomThemeList(list);
+  return list;
 }
 function mergeThemeLists(){
   var out=[],seen={};
@@ -228,9 +240,11 @@ function upsertCustomTheme(t){
 }
 function customThemeListFromProfile(row){
   if(!row)return [];
-  var sources=[profileValue(row,'customThemes'),profileValue(row,'custom_themes')];
+  /* The saved list lives under customThemes/custom_themes. Older builds saved
+     only the applied custom_theme, so include it as a list source as well. */
+  var sources=[profileValue(row,'customThemes'),profileValue(row,'custom_themes'),profileValue(row,'custom_theme')];
   var legacy=legacyRowSettings(row);
-  if(legacy){sources.push(legacy.customThemes,legacy.custom_themes)}
+  if(legacy){sources.push(legacy.customThemes,legacy.custom_themes,legacy.custom_theme)}
   var out=[];
   sources.forEach(function(raw){
     var arr=[];
@@ -484,12 +498,29 @@ function firstEmojiGrapheme(v){
   try{if(!/\p{Extended_Pictographic}/u.test(s))return ''}catch(e){return ''}
   return s;
 }
+function profileScopeKey(base,user){
+  var u=norm(user||currentUserId());
+  return u?base+'__'+u:'';
+}
+/* Nickname and avatar are per-account values. Scoping their local cache by
+   username prevents one account's display name from leaking into another
+   account on the same browser. Cloud values are applied on every login. */
+function profileStoredValue(base,user){
+  var key=profileScopeKey(base,user);
+  return key?String(lsGet(key)||'').trim():'';
+}
+function profileStoreValue(base,value,user){
+  var u=norm(user||currentUserId());
+  var key=u?base+'__'+u:base;
+  lsSet(key,value==null?'':String(value));
+  if(u)lsSet(base,value==null?'':String(value)); /* legacy mirror, never read */
+}
 function displayNickname(user){
-  var custom=String(lsGet('pt_nickname')||'').trim();
+  var custom=profileStoredValue('pt_nickname',user);
   return custom||displayName(user);
 }
-function profileAvatar(){
-  var v=String(lsGet('pt_avatar')||lsGet('pt_emoji')||'').trim();
+function profileAvatar(user){
+  var v=profileStoredValue('pt_avatar',user)||profileStoredValue('pt_emoji',user);
   if(v==='None')return '';
   if(AVATAR_CHOICES.indexOf(v)>=0&&v!=='None')return v;
   return firstEmojiGrapheme(v);
@@ -528,7 +559,7 @@ async function persistProfilePatch(patch){
 }
 function setProfileEmoji(v,quiet){
   var emoji=firstEmojiGrapheme(v);
-  lsSet('pt_avatar',emoji);lsSet('pt_emoji',emoji);
+  profileStoreValue('pt_avatar',emoji);profileStoreValue('pt_emoji',emoji);
   profileLabels();updateProfileUI();
   if(!quiet)settingsMsg(emoji?'Avatar set to '+emoji+'.':'Avatar removed.');
   persistProfilePatch({emoji:emoji||null});
@@ -538,7 +569,7 @@ function setProfileEmoji(v,quiet){
 function saveNickname(v){
   v=String(v==null?'':v).trim();
   v=v?v.charAt(0).toUpperCase()+v.slice(1):displayName(currentUser());
-  lsSet('pt_nickname',v);
+  profileStoreValue('pt_nickname',v);
   if(settingsModal){
     var input=settingsModal.querySelector('#pt-profile-nickname');
     if(input)input.value=v;
@@ -577,7 +608,12 @@ function updateProfileUI(){
 }
 function getSession(){var u=norm(lsGet(K_USER)),r=lsGet(K_ROLE);return u&&r?{username:u,role:r}:null}
 function saveSession(u,r){var nu=norm(u);lsSet(K_USER,nu);lsSet(K_ROLE,r||'student');session={username:nu,role:r||'student'}}
-function clearSession(){lsDel(K_USER);lsDel(K_ROLE);session=null}
+function clearSession(){
+  lsDel(K_USER);lsDel(K_ROLE);session=null;
+  /* Identity caches are now per-account. Remove the legacy unscoped mirrors so
+     an older cached build can never show the previous account's nickname. */
+  lsDel('pt_nickname');lsDel('pt_avatar');lsDel('pt_emoji');
+}
 
 /* ---------- theme bootstrap (falls back if a page lacks the head installer) ---------- */
 
@@ -1218,12 +1254,12 @@ function stepFX(){
 }
 function burst(originEl,options){
   options=options||{};
-  if(!options.force&&(!particlesAllowed()||!motionOK()))return;
-  /* Confetti and haptics share one rhythmic envelope: the celebratory
-     pop-and-shower pulse train fires the instant particles launch. */
+  /* Confetti and haptics share one rhythmic envelope: celebratory haptics fire
+     even when visual effects/motion are reduced, as long as Haptics is ON. */
   if(!options.noHaptic&&!options.fromShower){
     try{PTHaptics.confetti()}catch(e){}
   }
+  if(!options.force&&(!particlesAllowed()||!motionOK()))return;
   var rect=originEl&&originEl.getBoundingClientRect?originEl.getBoundingClientRect():null;
   var x=typeof options.x==='number'?options.x:(rect?rect.left+rect.width/2:window.innerWidth/2);
   var y=typeof options.y==='number'?options.y:(rect?rect.top+rect.height/2:window.innerHeight/2);
@@ -1244,8 +1280,8 @@ function burst(originEl,options){
   if(!fxRAF)fxRAF=requestAnimationFrame(stepFX);
 }
 function confettiShower(){
-  if(!fxEnabled||!motionOK())return;
   try{PTHaptics.confetti()}catch(e){}
+  if(!fxEnabled||!motionOK())return;
   [0.16,0.4,0.64,0.88].forEach(function(frac,k){
     setTimeout(function(){burst(null,{x:window.innerWidth*frac,y:window.innerHeight*0.1+Math.random()*36,count:26,power:1.35,spread:1.5,fromShower:true})},k*120);
   });
@@ -1269,11 +1305,15 @@ function streakToast(n){
   setTimeout(function(){if(el.parentNode)el.parentNode.removeChild(el)},2050);
 }
 function streakMilestone(n){
-  if(!fxEnabled||!motionOK())return;
-  window.PTCelebrate.burst(null,{x:window.innerWidth/2,y:window.innerHeight*0.24,
-    count:48,power:1.5,spread:1.7,
-    colors:['#fbbf24','#fde68a','#38bdf8','#34d399','#a78bfa','#f472b6']});
-  streakToast(n);
+  /* Streak milestone is a celebratory confetti/haptic rhythm even when visual
+     effects are off; haptics still respect the Haptics setting itself. */
+  try{PTHaptics.confetti()}catch(e){}
+  if(fxEnabled&&motionOK()){
+    window.PTCelebrate.burst(null,{x:window.innerWidth/2,y:window.innerHeight*0.24,
+      count:48,power:1.5,spread:1.7,
+      colors:['#fbbf24','#fde68a','#38bdf8','#34d399','#a78bfa','#f472b6'],noHaptic:true});
+    streakToast(n);
+  }
 }
 /* Brief expanding emerald ring around the element that was just answered. */
 function sparkle(el){
@@ -1693,10 +1733,10 @@ var ptLastHaptic=0,ptLastHapticTarget=null,ptLastTouchHaptic=0;
 function ptHapticInteractive(el){
   if(!el||!el.closest)return null;
   if(el.closest('.pt-native-haptic-lbl'))return null;
-  return el.closest('button,a,.opt,summary,[role="button"],[onclick],[tabindex="0"],'+
-    '.pt-pill-opt,.pt-theme-swatch,.pt-theme-cat-toggle,.pt-emoji-opt,.pt-settings-toggle,'+
-    '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,[data-theme],[data-emoji],'+
-    '[data-font-scale],[data-fx-level],[data-daily-goal],[data-ui-reset],[data-reset]');
+  return el.closest('button,a,.opt,summary,[role="button"],[role="tab"],[onclick],[tabindex="0"],'+
+    '.pt-pill-opt,.pt-theme-swatch,.pt-theme-card,.pt-theme-cat-toggle,.pt-emoji-opt,.pt-settings-toggle,'+
+    '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.t a,.t,'+
+    '[data-theme],[data-emoji],[data-font-scale],[data-fx-level],[data-daily-goal],[data-ui-reset],[data-reset]');
 }
 /* Passive, synchronous tap haptics: no forwarding layer, no preventDefault,
    and nothing ever painted above the control the finger actually touches. */
@@ -1769,12 +1809,44 @@ function ptWrapNativeChildren(el){
   if(!el.matches||el.matches('input,select,textarea'))return false;
   /* Never nest a label inside another label: it would swallow its own tap. */
   try{if(el.closest&&el.closest('label'))return false}catch(e){}
-  try{if(el.querySelector('input,select,textarea,label'))return false}catch(e){}
+  /* Do not wrap controls that contain form controls or labels; that creates
+     nested/competing activation targets and can double-fire taps on WebKit. */
+  try{if(el.querySelector&&el.querySelector('input,select,textarea,label'))return false}catch(e){}
+  /* Skip elements that are already native-label wrappers or have no children. */
+  try{if(el.querySelector&&el.querySelector('.pt-native-haptic-lbl'))return false}catch(e){}
   if(!el.childNodes||!el.childNodes.length)return false;
   var label=document.createElement('label');
   label.className='pt-native-haptic-lbl';
   label.style.cssText='display:contents;cursor:inherit';
   if(hapticsEnabled())label.setAttribute('for','pt-haptic-switch');
+  /* A native label wrapping anchor content can swallow navigation on some
+     mobile/WebKit tap paths because the label activates the switch control.
+     Keep the required wrapper, but provide a non-preventDefault navigation
+     fallback for real anchor taps. */
+  try{
+    if(el.tagName==='A'&&el.getAttribute('href')){
+      label.addEventListener('click',function(e){
+        try{
+          if(e&&e.defaultPrevented)return;
+          if(e&&e.button)return;
+          if(e&&((e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)))return;
+          var a=el;
+          var href=a.getAttribute('href');
+          if(!href||href.charAt(0)==='#')return;
+          if(a.target&&a.target!=='_self')return;
+          if(a.hasAttribute('download'))return;
+          var before=location.href;
+          setTimeout(function(){
+            try{
+              if(location.href!==before)return;
+              if(e&&e.defaultPrevented)return;
+              location.href=a.href;
+            }catch(err){}
+          },0);
+        }catch(err){}
+      },false);
+    }
+  }catch(e){}
   while(el.firstChild)label.appendChild(el.firstChild);
   el.appendChild(label);
   window.__ptNativeHapticWrapped=(window.__ptNativeHapticWrapped||0)+1;
@@ -1782,9 +1854,9 @@ function ptWrapNativeChildren(el){
 }
 /* Every clickable control on the site — top bar, cards, MCQs, tabs, chips,
    accordions, swatches, emoji pills, modal keys and Tools panels. */
-var PT_HAPTIC_CONTROL_SELECTOR='button,a,.opt,summary,[role="button"],[onclick],[tabindex="0"],'+
-  '.pt-pill-opt,.pt-theme-swatch,.pt-theme-cat-toggle,.pt-emoji-opt,.pt-settings-toggle,'+
-  '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab';
+var PT_HAPTIC_CONTROL_SELECTOR='button,a,.opt,summary,[role="button"],[role="tab"],[onclick],[tabindex="0"],'+
+  '.pt-pill-opt,.pt-theme-swatch,.pt-theme-card,.pt-theme-cat-toggle,.pt-emoji-opt,.pt-settings-toggle,'+
+  '.pt-settings-btn,.pt-custom-swatch,.pt-filter-chip,.pt-tab,.pt-tab-btn,.pill,.q-pill,.nav-pill,.question-pill,.pt-nav-pill,.pt-question-nav,.hub-card,.t a';
 function ptIsHapticControl(el){
   if(!el||el.nodeType!==1||!el.matches)return false;
   if(el.id==='pt-haptic-switch'||el.id==='pt-haptic-label')return false;
@@ -3705,7 +3777,9 @@ function openStatsModal(stats,onRetry,title,opts){
   opts=opts||{};
   var flagCount=opts.flagCount||0;
   var ov=stats&&stats.overall;
-  if(ov&&ov.answered>0&&Math.round(ov.correct/ov.answered*100)>=80)PTCelebrate.shower();
+  var done=!!(ov&&ov.total>0&&ov.answered>=ov.total);
+  var great=!!(ov&&ov.answered>0&&Math.round(ov.correct/ov.answered*100)>=80);
+  if(done||great){try{PTCelebrate.shower()}catch(e){}}
   var wrongCount=ov?ov.incorrect:0;
   var m=document.createElement('div');m.id='pt-stats-modal';
   m.innerHTML='<div class="pt-stats-modal-card"><div class="pt-stats-modal-head"><h2>'+esc(title||'Score Summary')+'</h2>'+
@@ -3848,7 +3922,7 @@ function renderThemeGrid(){
       '<span class="pt-theme-cat-title">'+CUSTOM_THEME_CAT+'</span>'+
       '<span class="pt-theme-cat-count">'+customCount+' theme'+(customCount===1?'':'s')+'</span>'+
       '<span class="pt-theme-cat-chevron" aria-hidden="true">'+(customOpen?'▾':'▸')+'</span></button>'+
-    '<div class="pt-theme-grid">'+(customList.length?customList.map(customThemeSwatchHTML).join(''):themeSwatchHTML('custom')+customEmpty)+'</div></div>';
+    '<div class="pt-theme-grid">'+(customList.length?customList.map(customThemeSwatchHTML).join(''):customEmpty)+'</div></div>';
   grid.innerHTML=custom+THEME_CATEGORIES.map(function(cat){
     var open=!!themeCatOpen[cat.label];
     return '<div class="pt-theme-category'+(open?' open':'')+'" data-theme-category="'+esc(cat.label)+'">'+
@@ -3898,20 +3972,29 @@ function renderOnboardSwatches(){
   });
 }
 function onboardKey(uid){return 'pt_onboarded_'+norm(uid)}
-function markOnboardedLocal(){
-  var uid=currentUserId();
-  if(uid)lsSet(onboardKey(uid),'1');
+function markOnboardedLocal(uid){
+  var keyUid=norm(uid||currentUserId()||(profileCache&&profileCache.username)||'');
+  if(keyUid)lsSet(onboardKey(keyUid),'1');
   lsSet('pt_theme_onboarded','1');
   if(profileCache)mergeProfileCache({onboarded:true,firstLoginSetupDone:true});
 }
-/* Onboarding is decided ONLY by the signed-in account's cloud profile.
-   localStorage from another user on the same device can never suppress it. */
-function cloudOnboarded(){
-  return !!(profileCache&&profileValue(profileCache,'onboarded'));
+function localOnboarded(uid){
+  var keyUid=norm(uid||currentUserId()||(profileCache&&profileCache.username)||'');
+  return !!(keyUid&&lsGet(onboardKey(keyUid))==='1');
 }
-function onboardDoneLocal(){return cloudOnboarded()}
+/* Onboarding is done when the cloud profile says so, OR this username already
+   completed onboarding locally on this device (guards PATCH lag/offline). Other
+   usernames on the same device keep their own per-user local key. */
+function cloudOnboarded(){
+  return !!(profileCache&&(profileValue(profileCache,'onboarded')===true||profileValue(profileCache,'firstLoginSetupDone')===true));
+}
+function onboardDoneLocal(uid){
+  return cloudOnboarded()||localOnboarded(uid);
+}
 function onboardUsername(){
-  var u=(profileCache&&profileCache.username)||currentUserId()||currentUser()||'';
+  /* Prefer the active session; a stale profileCache from the previous account
+     must never become the displayed/onboarding username. */
+  var u=currentUserId()||(profileCache&&profileCache.username)||currentUser()||'';
   return String(u||'');
 }
 function ptIntroBlockingOnboard(){
@@ -3953,18 +4036,33 @@ async function hydrateProfile(row){
   }
   /* Merge every saved theme from local storage, the cloud JSON column and any
      legacy row.settings object instead of overwriting the local list. */
-  var cloudThemes=readCustomThemeList();
-  if(cloudThemes.length)writeCustomThemeList(cloudThemes);
-  var orderedThemes=readCustomThemeList();
+  var orderedThemes=syncCustomThemeList();
   if(!readThemeStorage()&&orderedThemes.length){lsSet('pt_custom_theme',JSON.stringify(orderedThemes[orderedThemes.length-1]))}
+  var rowSettings=profileSettings(row);
   var cloudNickname=rowNickname(row);
-  if(!String(lsGet('pt_nickname')||'').trim()&&cloudNickname)lsSet('pt_nickname',cloudNickname);
+  if(cloudNickname){
+    profileStoreValue('pt_nickname',cloudNickname,row.username);
+  }else if(Object.prototype.hasOwnProperty.call(rowSettings,'nickname')){
+    /* The account explicitly cleared its display name on another device. */
+    profileStoreValue('pt_nickname','',row.username);
+  }
   var cloudEmoji=firstEmojiGrapheme(profileValue(row,'emoji')||'');
-  if(!profileAvatar()&&cloudEmoji)lsSet('pt_avatar',cloudEmoji);
+  if(cloudEmoji){
+    profileStoreValue('pt_avatar',cloudEmoji,row.username);
+    profileStoreValue('pt_emoji',cloudEmoji,row.username);
+  }else if(Object.prototype.hasOwnProperty.call(rowSettings,'emoji')){
+    /* Avatar removal is a real account change; do not let a stale local copy win. */
+    profileStoreValue('pt_avatar','',row.username);
+    profileStoreValue('pt_emoji','',row.username);
+  }
+  /* Keep the legacy unscoped mirrors in step with this account so even an older
+     cached build cannot surface the previous account's nickname or avatar. */
+  lsSet('pt_nickname',profileStoredValue('pt_nickname',row.username));
+  lsSet('pt_avatar',profileStoredValue('pt_avatar',row.username));
+  lsSet('pt_emoji',profileStoredValue('pt_emoji',row.username));
   /* An explicit local choice (including Mute Intro Audio ON) wins over a
      possibly stale cloud value; fresh devices still inherit either the legacy
      intro_sound flag or the newer settings.muteIntroAudio boolean. */
-  var rowSettings=profileSettings(row);
   var hasCloudMute=Object.prototype.hasOwnProperty.call(rowSettings,'muteIntroAudio');
   var cloudMute=profileValue(row,'muteIntroAudio');
   var cloudIntroSound=profileValue(row,'intro_sound');
@@ -4028,10 +4126,10 @@ async function finishOnboard(keepDefault){
   if(keepDefault&&onboardOriginal)setTheme(onboardOriginal,true);
   var nameInput=onboardModal.querySelector('#pt-onboard-name');
   var nick=String(nameInput&&nameInput.value||'').trim()||displayName(username)||'';
-  if(nick){nick=nick.charAt(0).toUpperCase()+nick.slice(1);lsSet('pt_nickname',nick)}
+  if(nick){nick=nick.charAt(0).toUpperCase()+nick.slice(1);profileStoreValue('pt_nickname',nick)}
   var input=onboardModal.querySelector('#pt-onboard-emoji'),emoji=profileAvatar();
   if(input)emoji=setProfileEmoji(input.value,true);
-  markOnboardedLocal();
+  markOnboardedLocal(username||uid);
   closeOnboard();
   updateProfileUI();
   try{
@@ -4045,6 +4143,8 @@ async function openOnboardIfNeeded(){
   if(!uid)return; /* brand-new accounts are prompted immediately after login */
   /* Never cover the intro: wait until it finishes or is skipped. */
   if(ptIntroBlockingOnboard()){scheduleOnboardAfterIntro();return}
+  var username=onboardUsername()||uid;
+  if(onboardDoneLocal(username)){markOnboardedLocal(username);return}
   if(!profileCache||norm(profileCache.username)!==uid||profileValue(profileCache,'onboarded')==null){
     try{
       var rows=await sb('app_users?username=eq.'+enc(uid)+'&select=*');
@@ -4053,12 +4153,12 @@ async function openOnboardIfNeeded(){
     /* The intro may have started while the profile request was in flight. */
     if(ptIntroBlockingOnboard()){scheduleOnboardAfterIntro();return}
   }
-  if(cloudOnboarded()){markOnboardedLocal();return}
+  username=onboardUsername()||uid;
+  if(onboardDoneLocal(username)){markOnboardedLocal(username);return}
   if(onboardModal)return;
-  var username=onboardUsername();
-  var prefill=displayName(username)||username;
+  var prefill=displayNickname(username)||username;
   var cloudEmoji=firstEmojiGrapheme(profileValue(profileCache,'emoji')||'');
-  if(cloudEmoji){try{lsSet('pt_avatar',cloudEmoji);lsSet('pt_emoji',cloudEmoji)}catch(e){}}
+  if(cloudEmoji){try{profileStoreValue('pt_avatar',cloudEmoji);profileStoreValue('pt_emoji',cloudEmoji)}catch(e){}}
   onboardOriginal=currentTheme();
   onboardFilter=categoryForTheme(onboardOriginal);
   onboardModal=document.createElement('div');onboardModal.id='pt-theme-onboard';
@@ -4220,6 +4320,9 @@ function openSettings(){
   if(settingsModal)return;
   closeUpdatesModal();
   closeStatsModal();
+  /* Re-merge local + cloud saved themes every time Settings opens so the
+     MY CUSTOM THEMES list and builder can never lose older saved themes. */
+  syncCustomThemeList();
   settingsModal=document.createElement('div');settingsModal.id='pt-settings-modal';
   var isAdmin=isAdminAccount();
   var customNow=readCustomTheme()||customThemeDefaults();
@@ -4358,6 +4461,10 @@ function openSettings(){
       var list=readCustomThemeList(),chosen=list[parseInt(customSwatch.dataset.customThemeIndex,10)];
       if(chosen){
         lsSet('pt_custom_theme',JSON.stringify(chosen));
+        writeCustomThemeList(list);
+        /* Applying a saved theme is a selection change too: sync it (and the
+           list it came from) to the account's JSON profile column. */
+        persistProfilePatch({custom_theme:JSON.stringify(chosen),customThemes:list,custom_themes:list});
         injectThemeCSS();applyBgPatterns();renderCustomThemeInputs(chosen);setTheme('custom',true);
         settingsMsg('Custom theme “'+chosen.name+'” applied.');
         PTSound.pop();
@@ -5809,6 +5916,16 @@ async function badgeData(){
 async function openBadgesModal(){
   closeStudyModal('pt-study-badges-modal');closeStatsModal();closeSettings();refreshStudyHubChips();
   var data=await badgeData();
+  try{
+    var seen=JSON.parse(lsGet('pt_badges_seen')||'[]');
+    if(!Array.isArray(seen))seen=[];
+    var newly=data.badges.filter(function(b){return b.ok&&seen.indexOf(b.id)<0}).map(function(b){return b.id});
+    if(newly.length){
+      seen=seen.concat(newly);
+      lsSet('pt_badges_seen',JSON.stringify(seen.slice(-200)));
+      try{PTCelebrate.shower()}catch(e){}
+    }
+  }catch(e){}
   var m=document.createElement('div');m.id='pt-study-badges-modal';
   m.innerHTML='<div class="pt-study-modal-card" role="dialog" aria-modal="true" aria-label="Personal badges">'+
     '<div class="pt-study-modal-head"><div><h2>🏅 Personal Badges</h2><p>'+data.unlocked+' of '+data.total+' unlocked · '+data.values.answered+' answers logged</p></div>'+
